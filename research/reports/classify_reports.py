@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+from decimal import Decimal, InvalidOperation
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RAW = os.path.join(HERE, "raw")
@@ -40,8 +41,17 @@ RULES = [
     ("hunt-oauth",           r"\boauth\b|authorization code|redirect_uri|openid|oidc"),
     ("hunt-jwt-crypto",      r"\bjwt\b|json web token|alg.?none|rs256|hs256|key confusion"),
     ("hunt-ntlm-info",       r"\bntlm\b|negotiate challenge|type-2 challenge"),
-    ("hunt-llm-ai",          r"prompt inject|\bllm\b|indirect injection|jailbreak|ascii smuggl|agentic|tool.?use exfil"),
-    ("hunt-rag-vector",      r"\brag\b|vector store|embedding|corpus poison"),
+    # AI/LLM/MCP: the assistant feature and the model-context-protocol / agent-runtime
+    # ecosystem are their own attack surface (localhost reachability, tool-level exec,
+    # agent-object authz). Without this vocabulary the coverage pass cannot see the
+    # class at all — recent MCP/AI disclosures landed in an unmapped bucket or in a
+    # generic web class (ssrf/rce/xss/idor) purely on their payload verb.
+    ("hunt-llm-ai",          r"prompt inject|\bllm\b|large language model|indirect injection|jailbreak|"
+                             r"ascii smuggl|agentic|tool.?use exfil|\bmcp\b|model context protocol|"
+                             r"copilot|chat ?bot|\bai (chat|assistant|agent|playground|gateway|hub|"
+                             r"model|feature|powered|tool)\b|guardrail|bedrock|genai|generative ai"),
+    ("hunt-rag-vector",      r"\brag\b|retrieval.augmented|vector (store|db|database)|embedding|"
+                             r"corpus poison|knowledge base poison"),
     # --- specific vuln classes ---
     ("hunt-ssrf",            r"\bssrf\b|server.?side request forgery|metadata (endpoint|service)|169\.254\.169\.254"),
     ("hunt-ssti",            r"\bssti\b|template inject|jinja|twig|freemarker|\berb\b|velocity"),
@@ -112,10 +122,23 @@ def load_raw():
     return recs
 
 
+def _score(value):
+    try:
+        score = Decimal(str(value))
+    except InvalidOperation:
+        return Decimal(0)
+    return score if score.is_finite() else Decimal(0)
+
+
+def signal(record):
+    """Sort by bounty, then votes, including numeric strings from exports."""
+    return _score(record.get("bounty")), _score(record.get("votes"))
+
+
 def main():
     recs = load_raw()
     per = {}
-    for r in sorted(recs, key=lambda r: -(r.get("bounty") or 0)):
+    for r in sorted(recs, key=signal, reverse=True):
         per.setdefault(classify_one(r), []).append(r)
     mapped = sum(len(v) for k, v in per.items() if k)
     print(f"classify: {len(recs)} report(s) — {mapped} mapped, {len(per.get(None, []))} unmapped.")

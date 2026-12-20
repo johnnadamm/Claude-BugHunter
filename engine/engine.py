@@ -26,6 +26,9 @@ from scope import Scope            # noqa: E402
 from state import Engagement       # noqa: E402
 import agent as A                  # noqa: E402
 import memory                     # noqa: E402  (autopilot ledger; import-isolated)
+import closure                    # noqa: E402  (coverage ledger / closure gate)
+import verifier                   # noqa: E402  (deterministic evidence capture + corroboration; never gates)
+import attack_metrics             # noqa: E402  (leak-proof generic metrics; opt-in, counters only)
 
 # deterministic priority by class (impact-ish); used by rank. Keep in sync with
 # skill_map.CLASS_SKILL so every routed class gets a sensible (non-default) weight.
@@ -50,18 +53,23 @@ DEFAULT_PHASES = ["recon", "rank", "map"]
 
 class Engine:
     def __init__(self, scope_path, base, model, max_hunts, max_turns, timeout, mock=False,
-                 allow_intrusive=False, parallel=3, expand=False, use_memory=False):
+                 allow_intrusive=False, parallel=3, expand=False, use_memory=False,
+                 use_metrics=False):
         self.scope = Scope.load(scope_path)
-        self.eng = Engagement(base, self.scope.name)
+        state_base = os.path.join(base, ".mock") if mock else base
+        self.eng = Engagement(state_base, self.scope.name)
         self.model, self.max_hunts = model, max_hunts
         self.max_turns, self.timeout, self.mock = max_turns, timeout, mock
         self.allow_intrusive = allow_intrusive
         self.expand = expand
         self.parallel = max(1, parallel)
-        self.use_memory = use_memory
+        self.use_memory = use_memory and not mock
+        self.use_metrics = use_metrics and not mock
         self.eng.log(f"engine start | scope={self.scope.name} in={self.scope.in_scope} "
                      f"out={self.scope.out_of_scope} seeds={self.scope.seeds} mock={mock} "
                      f"intrusive={'ALLOWED' if allow_intrusive else 'READ-ONLY (default)'}")
+        for w in getattr(self.scope, "warnings", []):
+            self.eng.log(f"scope: warning: {w}")
 
     # ---------------- rules of engagement (injected into every agent) ----------------
     def _roe(self):
@@ -70,7 +78,16 @@ class Engine:
                f"- SCOPE: ONLY these hosts are in scope: {hosts}. NEVER send a request to ANY other host "
                "(no third-party APIs / CDNs / SaaS such as emailjs, salesforce, google, etc.), even to 'prove' a "
                "finding. If proof would require touching an out-of-scope host/service, DO NOT do it — report the "
-               "finding but set proof_note='would require out-of-scope action (NOT performed)'.\n")
+               "finding but set proof_note='would require out-of-scope action (NOT performed)'.\n"
+               "- A bare domain rule (example.com) covers that domain AND all its subdomains; *.example.com "
+               "covers subdomains only; re: rules are regexes matched against the host.\n")
+        if self.scope.out_of_scope:
+            # The code gate denies these (deny wins), but the agent follows links and builds its
+            # own requests — it must be told the exclusions, or a host under an in-scope bare domain
+            # (admin.example.com under example.com) looks fair game and is only caught after the fact.
+            roe += (f"- EXCLUDED: these hosts are explicitly OUT of scope even when an in-scope rule above "
+                    f"would cover them (exclusions win): {', '.join(self.scope.out_of_scope)}. "
+                    "NEVER send any request to them.\n")
         if not self.allow_intrusive:
             roe += ("- READ-ONLY / NON-DESTRUCTIVE: do NOT perform any state-changing or intrusive action — no sending "
                     "emails, no writes/updates/deletes, no cache purge/revalidate, no account creation, no spam, no "
@@ -83,9 +100,15 @@ class Engine:
 
     def _scope_audit(self, f):
         """Deterministic safety net: which out-of-scope hosts did the agent's PoC touch?"""
-        blob = " ".join([str(f.get("request", "")), str(f.get("evidence", "")),
-                         " ".join(f.get("hosts_contacted") or [])])
-        hosts = set(re.findall(r'https?://([A-Za-z0-9.\-]+)', blob)) | set(f.get("hosts_contacted") or [])
+        contacted = _contacted_hosts(f.get("hosts_contacted"))
+        blob = " ".join([str(f.get("request", "")), str(f.get("evidence", "")), " ".join(contacted)])
+        # Capture the whole authority (up to / ? # or whitespace), not just the
+        # leading label run — a URL can hide its real connect host behind userinfo
+        # (`inscope@evil.com`), a backslash, or an IPv6 literal, and the old
+        # `[A-Za-z0-9.\-]+` pattern truncated there and missed it (#277). in_scope_host
+        # resolves each authority the same way the request would (fails closed on a
+        # host it cannot parse), so an unparseable or off-scope authority is flagged.
+        hosts = set(re.findall(r'https?://([^\s/?#]+)', blob)) | set(contacted)
         return sorted({h for h in hosts if h and not self.scope.in_scope_host(h)})
 
     # ---------------- osint (deterministic scope expansion) ----------------
@@ -110,13 +133,12 @@ class Engine:
         it. The apex alone is usually a marketing page; the real surface is on subdomains."""
         import osint as O
         from urllib.parse import urlparse
-        apexes = {".".join((urlparse(s).hostname or "").split(".")[-2:]) for s in self.scope.seeds}
         subs = set()
-        for apex in sorted(a for a in apexes if a):
+        for apex in O.enumeration_roots(self.scope):
             subs |= O.enumerate_subdomains(apex, log=self.eng.log)
         in_scope = [s for s in sorted(subs) if self.scope.in_scope_host(s)]
         self.eng.log(f"expand: {len(subs)} subdomain(s) -> {len(in_scope)} in scope; probing liveness...")
-        live, _ = O.probe_hosts(in_scope, log=self.eng.log)
+        live, _ = O.probe_hosts(in_scope, log=self.eng.log, scope=self.scope)
         new_seeds = sorted({t["url"] for t in live if t.get("url")})
         if new_seeds:
             self.scope.seeds = new_seeds
@@ -139,13 +161,14 @@ class Engine:
         from urllib.parse import urlparse
         # service / tech fingerprint of the seed target(s) — per-target (NOT subdomain enum)
         seed_hosts = sorted({urlparse(s).hostname for s in self.scope.seeds if urlparse(s).hostname})
-        tech, _ = O.probe_hosts(seed_hosts, log=self.eng.log)
+        seed_hosts = [h for h in seed_hosts if self.scope.in_scope_host(h)]   # don't probe out-of-scope seeds (#274)
+        tech, _ = O.probe_hosts(seed_hosts, log=self.eng.log, scope=self.scope)
         self.eng.state["targets"] = tech
         self.eng.save()
         for t in tech:
             self.eng.log(f"recon: service {t.get('host')} [{t.get('status')}] · {', '.join(t.get('tech', [])) or 'tech?'}")
         plat = R.platform_recon(self.scope, log=self.eng.log)        # .well-known / Firebase / OAuth / robots
-        api = R.openapi_recon(self.scope, log=self.eng.log)          # OpenAPI schema -> categorized + auth-sweep
+        api = R.openapi_recon(self.scope, log=self.eng.log, allow_intrusive=self.allow_intrusive)          # OpenAPI schema -> categorized + auth-sweep
         endpoints, oos = R.spa_recon(self.scope, log=self.eng.log)   # current API endpoints + JS secrets
         params = R.gather_params(self.scope, log=self.eng.log)       # all input parameters (gau historical)
         # categorize every (endpoint | param) into its applicable attack classes, expand to work units
@@ -206,8 +229,24 @@ class Engine:
                 lines.append(f"- **{c}** → {', '.join('`'+s+'`' for s in SM.skills_for(c))}  ·  "
                              f"`{SM.probe_for(c, url, param)}`")
             lines.append("")
+        # Advisory: rank classes by this stack's recorded hit-rate (opt-in, read-only).
+        # It ranks hypotheses for the operator — it NEVER auto-fires, and scope, the
+        # corroborator, and the 7-Q gate still apply downstream exactly as before.
+        if self.use_metrics:
+            try:
+                ranked = attack_metrics.rank(attack_metrics._stack_sig(tech))
+                if ranked:
+                    lines += ["", "## Suggested focus — by past hit-rate on this stack (advisory, not auto-run)", ""]
+                    for r in ranked[:10]:
+                        tq = "" if r["technique"] in ("", "none") else f" / {r['technique']}"
+                        lines.append(f"- **{r['vuln_class']}**{tq} — "
+                                     f"hit-rate {r['hit_rate']:.0%} ({r['successes']}/{r['attempts']})")
+                        self.eng.log(f"map: suggest {r['vuln_class']}{tq} "
+                                     f"(hit-rate {r['hit_rate']:.0%}, {r['successes']}/{r['attempts']})")
+            except Exception as e:
+                self.eng.log(f"metrics: ranking skipped ({e})")
         path = os.path.join(self.eng.dir, "arsenal.md")
-        open(path, "w").write("\n".join(lines))
+        open(path, "w", encoding="utf-8").write("\n".join(lines))
         self.eng.log(f"map: wrote arsenal map -> {path}  ← focus your 20% here (or run --hunt to auto-test)")
 
     # ---------------- parallel runner ----------------
@@ -217,7 +256,12 @@ class Engine:
         state writes, so there's no race on state.json."""
         if self.parallel <= 1 or len(items) <= 1:
             for it in items:
-                yield it, fn(it)
+                try:
+                    result = fn(it)
+                except Exception as e:
+                    self.eng.log(f"  worker error on {it.get('url')}: {e}")
+                    result = {}
+                yield it, result
             return
         from concurrent.futures import ThreadPoolExecutor, as_completed
         with ThreadPoolExecutor(max_workers=self.parallel) as ex:
@@ -243,7 +287,8 @@ class Engine:
         for it in wl:
             if not self.scope.in_scope_host(it["url"]):     # belt-and-suspenders scope gate
                 self.eng.log(f"hunt: REFUSING out-of-scope {it['url']} ({self.scope.reject_reason(it['url'])})")
-                self.eng.mark_tested(it)
+                self.eng.mark_tested(it, coverage="out_of_scope",
+                                     note=self.scope.reject_reason(it["url"]))
                 continue
             if self.use_memory:
                 d = memory.skip_decision(memory._host(it["url"]), tech, it)
@@ -252,7 +297,8 @@ class Engine:
                                  f"{it.get('vuln_class')}@{it['url']}")
                     if d["carry"]:
                         self.eng.confirm(d["carry"], d["carry"]["verdict"])
-                    self.eng.mark_tested(it)
+                    self.eng.mark_tested(it, coverage="finding" if d["carry"] else "clean",
+                                         note=f"{LEDGER_SKIP_NOTE} ({d['reason']})")
                     continue
             todo.append(it)
         self.eng.log(f"hunt: testing {len(todo)} item(s), {self.parallel} at a time")
@@ -265,19 +311,32 @@ class Engine:
                 reason = (f or {}).get("error", "worker-exception")
                 self.eng.log(f"hunt: ⚠ NOT tested ({reason}) — left on worklist: "
                              f"{it.get('vuln_class')}@{it.get('url')}")
+                # blocked is NOT covered — it ships as a caveat until it is retried
+                self.eng.record_coverage(it, "blocked", reason)
                 continue
-            self.eng.mark_tested(it)
+            # Persist any blind-XSS OOB canary the agent planted, so a callback that
+            # fires on a LATER run (after domain/worker rotation) can be correlated.
+            self._record_plants(it, f)
             if f.get("vulnerable"):
                 oos = self._scope_audit(f)
                 cand = {"url": it["url"], "param": it.get("param", ""), "vuln_class": it.get("vuln_class"),
                         "severity": f.get("severity", "unknown"), "evidence": f.get("evidence", ""),
                         "request": f.get("request", ""), "proof_note": f.get("proof_note", ""),
                         "scope_warning": oos or None}
-                self.eng.add_candidate(cand)
+                self.eng.mark_tested(it, candidate=cand, coverage="finding")
+                # Deterministic, read-only evidence capture (never gates promotion).
+                # Best-effort: a capture failure must never break the hunt.
+                if not getattr(self, "mock", True):
+                    try:
+                        verifier.capture_exchange(cand, verifier.default_fetch, self.scope)
+                        self.eng.save()
+                    except Exception as e:
+                        self.eng.log(f"verifier: capture skipped ({e})")
                 self.eng.log((f"hunt: ⚠ CANDIDATE {cand['vuln_class']} @ {it['url']} — PoC touched OUT-OF-SCOPE "
                               f"host(s): {', '.join(oos)} (flagged)") if oos
                              else f"hunt: CANDIDATE {cand['vuln_class']} @ {it['url']}")
             else:
+                self.eng.mark_tested(it, coverage="clean")
                 self.eng.log(f"hunt: nothing on {it.get('vuln_class')}@{it['url']}")
 
     def _hunt_agent(self, it):
@@ -297,6 +356,7 @@ class Engine:
                 f"End with a fenced ```json``` object: "
                 f'{{"vulnerable":true|false,"severity":"low|medium|high|critical","evidence":"<what proves it>",'
                 f'"request":"<the winning request>","hosts_contacted":["every host you sent a request to"],'
+                f'"oob_token":"<Collaborator/interactsh subdomain token you planted for a blind payload, else empty>",'
                 f'"proof_note":"<empty, or why proof was limited by scope/read-only>"}}.')
         r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout)
         if r.get("error"):
@@ -306,31 +366,74 @@ class Engine:
             return {"vulnerable": False, "errored": True, "error": r["error"],
                     "rate_limited": r["error"] == "rate-limited"}
         verdict = A.extract_json(r["result"])
-        if verdict is None:
-            # Agent ran but produced no parseable verdict — inconclusive, not a real negative.
-            self.eng.log(f"hunt: no parseable verdict for {it['url']} — inconclusive, left for retry")
+        if not isinstance(verdict, dict) or not isinstance(verdict.get("vulnerable"), bool):
+            # Agent ran but produced no usable verdict — inconclusive, not a real negative.
+            self.eng.log(f"hunt: no usable verdict for {it['url']} — inconclusive, left for retry")
             return {"vulnerable": False, "errored": True, "error": "no-verdict"}
         return verdict
+
+    def _record_plants(self, it, f):
+        """Persist a planted blind-XSS OOB canary for cross-run correlation.
+
+        Additive and gated (symmetry with record_finding): a no-op in mock mode,
+        without --use-memory, or when the verdict carries no token. Best-effort —
+        a ledger failure must never break the hunt.
+        """
+        if getattr(self, "mock", True) or not getattr(self, "use_memory", False):
+            return
+        token = (f or {}).get("oob_token") or (f or {}).get("canary")
+        if not token:
+            return
+        try:
+            memory.record_plant(self.scope.name, memory._host(it["url"]), str(token),
+                                 vuln_class=it.get("vuln_class", "xss"),
+                                 sink=it.get("param", ""), url=it["url"])
+        except Exception as e:
+            self.eng.log(f"memory: plant capture skipped ({e})")
 
     # ---------------- validate ----------------
     def validate(self):
         self.eng.set_phase("validate")
-        pending = [c for c in self.eng.state["candidates"]
-                   if not any(cf.get("url") == c["url"] and cf.get("vuln_class") == c["vuln_class"]
-                              for cf in self.eng.state["confirmed"])]
-        self.eng.log(f"validate: {len(pending)} candidate(s) to adversarially verify, {self.parallel} at a time")
-        for c, v in self._run_parallel(self._validate_agent, pending):
-            if v and v.get("real"):
+        confirmed_keys = {self.eng._key(finding) for finding in self.eng.state["confirmed"]}
+        finished_keys = confirmed_keys | set(self.eng.state["rejected"])
+        pending = [candidate for candidate in self.eng.state["candidates"]
+                   if self.eng._key(candidate) not in finished_keys]
+        in_scope = []
+        for candidate in pending:
+            reason = self.scope.reject_reason(candidate["url"])
+            if reason is not None:
+                self.eng.log(f"validate: REFUSING {candidate['url']} ({reason})")
+                continue
+            in_scope.append(candidate)
+        self.eng.log(f"validate: {len(in_scope)} candidate(s) to adversarially verify, {self.parallel} at a time")
+        for c, v in self._run_parallel(self._validate_agent, in_scope):
+            if not v or v.get("errored"):
+                self.eng.log(f"validate: inconclusive {c['vuln_class']} @ {c['url']} — "
+                             f"{(v or {}).get('reason', 'worker error')}")
+            elif v.get("real"):
                 if v.get("severity"):
                     c["severity"] = v["severity"]  # use the validator's CALIBRATED severity, not the hunt's
-                self.eng.confirm(c, v)
+                # Deterministic corroboration tag (EVIDENCE, not a gate): pure, no
+                # network, no effect on this confirm() decision. Tag rides into the
+                # stored finding via confirm()'s copy. Best-effort.
                 try:
-                    memory.record_finding(self.scope.name, memory._host(c["url"]), self._tech(), c, v)
+                    verifier.corroborate(c)
                 except Exception as e:
-                    self.eng.log(f"memory: capture skipped ({e})")
+                    self.eng.log(f"verifier: corroborate skipped ({e})")
+                self.eng.confirm(c, v)
+                # Cross-engagement capture persists host/url — gated behind use_memory
+                # (symmetry with the skip/read side). Default = nothing pooled across
+                # engagements. Opt-in --use-memory keeps the ledger working as before.
+                if not self.mock and self.use_memory:
+                    try:
+                        memory.record_finding(self.scope.name, memory._host(c["url"]), self._tech(), c, v)
+                    except Exception as e:
+                        self.eng.log(f"memory: capture skipped ({e})")
                 self.eng.log(f"validate: CONFIRMED {c['vuln_class']} @ {c['url']} ({v.get('severity','')})"
                              + (f" ⚠ scope-flagged: {', '.join(c['scope_warning'])}" if c.get('scope_warning') else ''))
             else:
+                self.eng.state["rejected"].append(self.eng._key(c))
+                self.eng.save()
                 self.eng.log(f"validate: rejected (false positive) {c['vuln_class']} @ {c['url']} — "
                              f"{(v or {}).get('reason', 'no verdict')}")
 
@@ -349,18 +452,23 @@ class Engine:
         r = A.run_agent(task, model=self.model, max_turns=self.max_turns, timeout=self.timeout)
         if r.get("error"):
             self.eng.log(f"validate agent error: {r['error']}")
-            return {"real": False, "reason": f"verify error: {r['error']}"}
-        return A.extract_json(r["result"]) or {"real": False, "reason": "no verdict"}
+            return {"real": False, "reason": f"verify error: {r['error']}", "errored": True}
+        verdict = A.extract_json(r["result"])
+        if not isinstance(verdict, dict) or not isinstance(verdict.get("real"), bool):
+            return {"real": False, "reason": "no usable verdict", "errored": True}
+        return verdict
 
     # ---------------- report ----------------
     def report(self):
         self.eng.set_phase("report")
         c = self.eng.state["confirmed"]
         s = self.eng.summary()
+        cov = closure.evaluate(self.eng.state)
         lines = [f"# Engagement report — {self.scope.name}", "",
                  f"In scope: `{'`, `'.join(self.scope.in_scope)}`  ",
                  f"Surface mapped: {s['surface']} · tested: {s['tested']} · "
-                 f"candidates: {s['candidates']} · **confirmed: {s['confirmed']}**", ""]
+                 f"candidates: {s['candidates']} · **confirmed: {s['confirmed']}**  ",
+                 f"Coverage: **{'complete' if cov['clean'] else 'INCOMPLETE'}** — {cov['reason']}", ""]
         if not c:
             lines += ["No confirmed findings.", ""]
         flagged = [f for f in c if f.get("scope_warning")]
@@ -369,24 +477,88 @@ class Engine:
                       f"review before reporting to the client.**", ""]
         for i, f in enumerate(c, 1):
             block = [f"## {i}. {f.get('vuln_class','?').upper()} — {f.get('severity','?')}",
-                     f"- **URL:** `{f['url']}`" + (f" (param `{f['param']}`)" if f.get("param") else "")]
+                     f"- **URL:** {_md_code(f['url'])}"
+                     + (f" (param {_md_code(f['param'])})" if f.get("param") else "")]
             if f.get("scope_warning"):
                 block.append(f"- ⚠️ **SCOPE WARNING:** PoC referenced out-of-scope host(s): "
-                             f"`{'`, `'.join(f['scope_warning'])}` — verify the in-scope finding holds without them.")
+                             f"{', '.join(map(_md_code, f['scope_warning']))} — verify the in-scope finding holds without them.")
             if f.get("proof_note"):
                 block.append(f"- **Proof note:** {f['proof_note']}")
             block += [f"- **Evidence:** {f.get('evidence','')}",
-                      f"- **Request:** `{f.get('request','')}`",
-                      f"- **Verifier:** {f.get('verdict',{}).get('reason','')}", ""]
+                      "- **Request:**" + _md_request(f.get("request", "")),
+                      f"- **Verifier:** {f.get('verdict',{}).get('reason','')}"]
+            if f.get("corroboration"):
+                block.append(f"- **Corroboration (deterministic, not a gate):** "
+                             f"{f['corroboration']} — {f.get('corroboration_signal','')}")
+            ex = f.get("exchange") or {}
+            if ex.get("replayed"):
+                block.append(f"- **Captured exchange:** {_md_code(ex.get('request_line',''))} → "
+                             f"HTTP {ex.get('status','?')}"
+                             + (f", Location: {_md_code(ex['location'])}" if ex.get("location") else ""))
+            block.append("")
             lines += block
+        # Coverage caveats are generated from the ledger, never hand-written.
+        lines += ["", closure.render_caveats(self.eng.state, cov)]
         path = os.path.join(self.eng.dir, "report.md")
-        open(path, "w").write("\n".join(lines))
+        open(path, "w", encoding="utf-8").write("\n".join(lines))
         self.eng.log(f"report: wrote {len(c)} confirmed finding(s) -> {path}")
-        try:
-            memory.record_run(self.scope.name, self._tech(), self.eng.state["tested"], self.eng.state["confirmed"])
-        except Exception as e:
-            self.eng.log(f"memory: rollup skipped ({e})")
+        if not self.mock and self.use_memory:
+            try:
+                memory.record_run(self.scope.name, self._tech(), self._hunted_keys(), self.eng.state["confirmed"])
+            except Exception as e:
+                self.eng.log(f"memory: rollup skipped ({e})")
+        # Leak-proof generic metrics (opt-in, counters-only, no host/url). Separate
+        # store from the ledger; aggregates this run BY CLASS for cross-target ranking.
+        if not self.mock and self.use_metrics:
+            try:
+                self._update_metrics()
+            except Exception as e:
+                self.eng.log(f"metrics: update skipped ({e})")
         return path
+
+    def _update_metrics(self):
+        """Feed the metrics store only what earlier runs of this engagement have not.
+
+        state["tested"] and state["confirmed"] are cumulative across resumed runs,
+        but the store adds whatever it is given. Remember which tested keys and
+        which confirmed findings were already counted, so a resumed run (or a
+        report-only rerun) never adds them a second time.
+
+        Only real attempts count, as for the ledger's negatives: an item refused
+        as out of scope or skipped via the ledger sent no request, and a finding
+        carried forward from the ledger was won (and counted) by an earlier
+        engagement. Counting them would write attempts nobody made, and a
+        dead-class skip would feed its own evidence back as a failure."""
+        st = self.eng.state
+        done = st.setdefault("metrics_counted", {"tested": [], "confirmed": []})
+        seen_t, seen_c = set(done["tested"]), set(done["confirmed"])
+        new_t = [k for k in self._hunted_keys() if k not in seen_t]
+        new_c = [f for f in st["confirmed"] if self.eng._key(f) not in seen_c
+                 and not (isinstance(f.get("verdict"), dict) and f["verdict"].get("from_memory"))]
+        if not new_t and not new_c:
+            return
+        if attack_metrics.update_from_run(attack_metrics._stack_sig(self._tech()), new_t, new_c):
+            done["tested"] += new_t
+            done["confirmed"] += [self.eng._key(f) for f in new_c if self.eng._key(f) not in seen_c]
+            self.eng.save()
+
+    def _hunted_keys(self):
+        """Tested keys a hunt agent actually ran on.
+
+        state["tested"] also holds items the hunt loop closed without sending a
+        request: refused as out of scope, or skipped via the ledger. Those are
+        not evidence that the class failed on this stack, so they must not feed
+        the ledger's negatives. Keys with no coverage record (state written
+        before the ledger existed) are kept, as before."""
+        by_item = self.eng.state.get("coverage_by_item", {})
+        keys = []
+        for k in self.eng.state["tested"]:
+            rec = by_item.get(k)
+            if rec is not None and (rec.get("verdict") not in ("clean", "finding")
+                                    or str(rec.get("note", "")).startswith(LEDGER_SKIP_NOTE)):
+                continue
+            keys.append(k)
+        return keys
 
     def run(self, phases):
         for ph in ALL_PHASES:
@@ -394,6 +566,62 @@ class Engine:
                 getattr(self, ph)()
         self.eng.set_phase("done")
         self.eng.log(f"engine done | {self.eng.summary()}")
+
+
+# coverage note on items the hunt loop closed from the ledger without testing
+LEDGER_SKIP_NOTE = "skipped via ledger"
+
+
+def _md_code(value):
+    """`value` as one Markdown code span, whatever backticks it carries.
+
+    A PoC often holds backticks (`;`id``, alert`1`, ${`x`}); wrapped in single
+    backticks they closed the span early and the rest rendered as Markdown. The
+    fence is one backtick longer than the longest run inside (CommonMark), and a
+    value that starts or ends with a backtick is padded so the fence stays apart.
+    Line breaks become spaces: a blank line would end the span and the list item."""
+    s = " ".join(str(value).splitlines())
+    fence = "`" * (max(map(len, re.findall(r"`+", s)), default=0) + 1)
+    pad = " " if s[:1] == "`" or s[-1:] == "`" else ""
+    return f"{fence}{pad}{s}{pad}{fence}"
+
+
+def _md_request(value):
+    """The winning request after "- **Request:**": inline when it is one line,
+    else a fenced block inside the list item, so a raw HTTP request (headers, a
+    blank line, a body) keeps its lines instead of breaking the report."""
+    s = str(value).strip("\r\n")
+    lines = s.splitlines()
+    if len(lines) <= 1:
+        return " " + _md_code(s)
+    fence = "`" * max(3, max(map(len, re.findall(r"`+", s)), default=0) + 1)
+    return "\n" + "\n".join(("  " + ln) if ln else "" for ln in [fence, *lines, fence])
+
+
+def _contacted_hosts(value):
+    """The agent's `hosts_contacted`, as a list of host strings.
+
+    The prompt asks for a JSON list of strings, but the value is model output.
+    A bare string ("evil.com" or "a.com, b.com") must be read as host names,
+    not iterated into single characters that hide the real host from the
+    audit. A null or empty entry is dropped. Any other entry (a number, an
+    object) is kept as its text, so it still reaches the scope check and is
+    flagged rather than silently ignored or crashing the hunt loop."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    elif not isinstance(value, (list, tuple, set)):
+        value = [value]
+    hosts = []
+    for entry in value:
+        if entry is None:
+            continue
+        if isinstance(entry, str):
+            hosts += [h for h in re.split(r"[\s,]+", entry) if h]
+        else:
+            hosts.append(json.dumps(entry, sort_keys=True, default=str))
+    return hosts
 
 
 # ---- mock fixtures for --mock flow validation (no agents) ----
@@ -417,6 +645,13 @@ MOCK_VALIDATE = {
 
 
 def main():
+    # Windows/non-UTF-8 locales default stdout to the code page (cp1252), which
+    # crashes on the '->' / em-dash characters the engine prints. Force UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--scope", required=True, help="engagement/scope JSON (name, in_scope, out_of_scope, seeds)")
     ap.add_argument("--base", default="~/.bughunter-engagements")
@@ -436,17 +671,28 @@ def main():
                     help="OSINT bridge: enumerate subdomains, probe, and recon every live in-scope host "
                          "(the apex is usually just marketing; the real surface is on subdomains)")
     ap.add_argument("--use-memory", action="store_true",
-                    help="OPT-IN: skip provably-wasteful agent calls (known-confirmed / dead-class) "
-                         "using the autopilot ledger. Default OFF = full coverage.")
+                    help="OPT-IN: cross-engagement autopilot ledger — BOTH reads (skip known-confirmed / "
+                         "dead-class) AND writes (persist host/url findings + per-target rollup for /pickup). "
+                         "Default OFF = full coverage AND nothing target-identifying pooled across engagements.")
+    ap.add_argument("--use-metrics", action="store_true",
+                    help="OPT-IN: record leak-proof generic attack metrics (counters keyed by tech-stack + "
+                         "vuln-class only — never host/url/body) and rank class suggestions by past hit-rate. "
+                         "Separate store, advisory only. Default OFF.")
     a = ap.parse_args()
-    if a.phases:
+    if a.max_hunts < 0:                           # a negative value would slice the worklist from the end
+        ap.error("--max-hunts must be 0 or more")
+    if a.phases is not None:
         phases = [p.strip() for p in a.phases.split(",") if p.strip()]
+        unknown = sorted(set(phases) - set(ALL_PHASES))
+        if unknown or not phases:
+            reason = f"unknown phase(s): {', '.join(unknown)}" if unknown else "no phases supplied"
+            ap.error(f"--phases: {reason}; choose from {', '.join(ALL_PHASES)}")
     elif a.hunt:
         phases = ALL_PHASES                       # full: map then auto-test
     else:
         phases = DEFAULT_PHASES                   # default: recon -> rank -> map, then STOP for the operator
     eng = Engine(a.scope, a.base, a.model, a.max_hunts, a.max_turns, a.timeout, a.mock,
-                 a.allow_intrusive, a.parallel, a.expand, a.use_memory)
+                 a.allow_intrusive, a.parallel, a.expand, a.use_memory, a.use_metrics)
     eng.run(phases)
     print("\n" + json.dumps(eng.eng.summary(), indent=2))
     print("engagement dir:", eng.eng.dir)

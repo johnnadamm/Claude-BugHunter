@@ -1,5 +1,5 @@
 # =====================================================================
-# install-community-skills.ps1 — OPTIONAL: refresh vendored skills from upstream
+# install-community-skills.ps1 - OPTIONAL: refresh vendored skills from upstream
 #
 # Native Windows port of install-community-skills.sh. No WSL, no bash.
 # Requires: git, Windows PowerShell 5.1+ or PowerShell 7+.
@@ -56,8 +56,14 @@ if ((Test-Path -LiteralPath $bbSkill -PathType Container)) {
         if ($content -match 'Master workflow') {
             Write-Host "+ shuvonsec bug-bounty already installed"
         } else {
+            # Keep backups OUTSIDE ~/.claude/skills so they aren't loaded as
+            # duplicate skills by Claude Code / OpenCode.
             $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
-            $backup = "$bbSkill.backup-$stamp"
+            $backupRoot = Join-Path $HOME '.claude\install-backups'
+            if (-not (Test-Path -LiteralPath $backupRoot)) {
+                New-Item -ItemType Directory -Force -Path $backupRoot | Out-Null
+            }
+            $backup = Join-Path $backupRoot "bug-bounty.backup-$stamp"
             Write-Host "Backing up existing custom bug-bounty skill to $backup"
             Move-Item -LiteralPath $bbSkill -Destination $backup -Force
         }
